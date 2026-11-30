@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+
+DATA_DIR="./data"
+RAW_DIR="$DATA_DIR/raw"
+ARCHIVE="$DATA_DIR/data.zip"
+
+mkdir -p "$RAW_DIR"
+
+curl -L -o "$ARCHIVE" \
+  https://www.kaggle.com/api/v1/datasets/download/nih-chest-xrays/data
+
+spinner() {
+  local pid=$1
+  local frames='|/-\'
+  local i=0
+  tput civis 2>/dev/null || true               # hide cursor
+  while kill -0 "$pid" 2>/dev/null; do
+    printf "\r%s Unzipping..." "${frames:i++%${#frames}:1}"
+    sleep 0.1
+  done
+  tput cnorm 2>/dev/null || true               # restore cursor
+  printf "\r\033[K"                            # clear the line
+}
+
+unzip -q "$ARCHIVE" -d "$RAW_DIR" &
+UNZIP_PID=$!
+
+spinner "$UNZIP_PID"
+wait "$UNZIP_PID"    # propagates unzip's exit code, so set -e still works
+
+echo "Unzip complete."
+rm "$ARCHIVE"
