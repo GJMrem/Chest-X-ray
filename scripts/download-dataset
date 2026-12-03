@@ -7,7 +7,7 @@ ARCHIVE="$DATA_DIR/data.zip"
 
 mkdir -p "$RAW_DIR"
 
-curl -L -o "$ARCHIVE" \
+curl -L -C - -o "$ARCHIVE" \
   https://www.kaggle.com/api/v1/datasets/download/nih-chest-xrays/data
 
 spinner() {
