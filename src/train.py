@@ -7,12 +7,14 @@ import random
 import time
 from pathlib import Path
 
+import mlflow
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from src.dataset import ImageRecord, ChestXrayDataset
 from src.models import ChestXrayClassifier
@@ -88,7 +90,7 @@ def evaluate(
     targets: list[np.ndarray] = []
     probabilities: list[np.ndarray] = []
     with torch.inference_mode():
-        for images, labels in loader:
+        for images, labels in tqdm(loader, desc="Validation", leave=False):
             images = images.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, enabled=use_amp):
                 logits = model(images)
@@ -109,6 +111,16 @@ def evaluate(
 
 
 def train(args: argparse.Namespace) -> None:
+    tracking_uri = getattr(args, "mlflow_tracking_uri", "sqlite:///mlruns/mlflow.db")
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(
+        getattr(args, "mlflow_experiment", "chest-x-ray-classifier")
+    )
+    with mlflow.start_run():
+        _train_model(args)
+
+
+def _train_model(args: argparse.Namespace) -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -159,6 +171,31 @@ def train(args: argparse.Namespace) -> None:
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    mlflow.log_params(
+        {
+            "metadata": str(args.metadata),
+            "train_dir": str(args.train_dir),
+            "validation_dir": str(args.validation_dir),
+            "dataset_images": dataset_image_count,
+            "sampled_images": len(train_records),
+            "train_images": len(train_records),
+            "validation_images": len(validation_records),
+            "train_patients": len({record.patient_id for record in train_records}),
+            "validation_patients": len(
+                {record.patient_id for record in validation_records}
+            ),
+            "image_size": args.image_size,
+            "batch_size": args.batch_size,
+            "workers": args.workers,
+            "epochs": args.epochs,
+            "learning_rate": args.learning_rate,
+            "patience": args.patience,
+            "seed": args.seed,
+            "max_images": args.max_images,
+            "device": str(device),
+            "labels": ", ".join(label_names),
+        }
+    )
     model = ChestXrayClassifier(num_labels=len(label_names)).to(device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=positive_weights.to(device))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
@@ -184,7 +221,12 @@ def train(args: argparse.Namespace) -> None:
         start = time.monotonic()
         total_loss = 0.0
         seen = 0
-        for batch_index, (images, labels) in enumerate(train_loader, start=1):
+        progress = tqdm(
+            train_loader,
+            desc=f"Epoch {epoch}/{args.epochs}",
+            leave=False,
+        )
+        for images, labels in progress:
             images = images.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -197,23 +239,30 @@ def train(args: argparse.Namespace) -> None:
             batch_count = len(images)
             total_loss += loss.item() * batch_count
             seen += batch_count
-            if batch_index % 100 == 0:
-                print(
-                    f"Epoch {epoch}/{args.epochs} "
-                    f"batch {batch_index}/{len(train_loader)} "
-                    f"loss={total_loss / seen:.4f}",
-                    flush=True,
-                )
+            progress.set_postfix(loss=f"{total_loss / seen:.4f}")
 
         macro_auc, aucs = evaluate(model, validation_loader, device, use_amp)
+        epoch_seconds = time.monotonic() - start
         epoch_metrics: dict[str, object] = {
             "epoch": epoch,
             "train_loss": total_loss / seen,
             "validation_macro_auroc": macro_auc,
             "validation_auroc_by_label": aucs,
-            "seconds": time.monotonic() - start,
+            "seconds": epoch_seconds,
         }
         history.append(epoch_metrics)
+        mlflow.log_metrics(
+            {
+                "train_loss": total_loss / seen,
+                "validation_macro_auroc": macro_auc,
+                "epoch_seconds": epoch_seconds,
+                **{
+                    f"validation_auroc_{label.lower().replace(' ', '_')}": auc
+                    for label, auc in aucs.items()
+                },
+            },
+            step=epoch,
+        )
         print(
             f"Epoch {epoch}/{args.epochs}: "
             f"train_loss={total_loss / seen:.4f}, "
@@ -276,6 +325,8 @@ def train(args: argparse.Namespace) -> None:
 
     print(f"Best checkpoint: {checkpoint_path}")
     print(f"Metrics: {metrics_path}")
+    mlflow.log_artifact(str(checkpoint_path))
+    mlflow.log_artifact(str(metrics_path))
 
 
 def parse_args() -> argparse.Namespace:
@@ -295,6 +346,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument(
+        "--mlflow-tracking-uri",
+        default="sqlite:///mlflow.db",
+        help="MLflow tracking URI (defaults to the local ./mlflow.db database)",
+    )
+    parser.add_argument(
+        "--mlflow-experiment",
+        default="chest-x-ray-classifier",
+        help="MLflow experiment name",
+    )
     parser.add_argument("--patience", type=int, default=5,
                         help="Stop after this many epochs without validation improvement")
     parser.add_argument("--seed", type=int, default=42)

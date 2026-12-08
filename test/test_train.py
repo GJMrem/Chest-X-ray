@@ -2,6 +2,7 @@ import csv
 import json
 from argparse import Namespace
 
+import mlflow
 import torch
 from torch.utils.data import DataLoader
 
@@ -128,6 +129,8 @@ def test_evaluate_returns_per_label_and_macro_auc(tmp_path):
 def test_train_writes_checkpoint_and_metrics(tmp_path, monkeypatch):
     from PIL import Image
 
+    monkeypatch.chdir(tmp_path)
+
     class TinyClassifier(torch.nn.Module):
         def __init__(self, num_labels):
             super().__init__()
@@ -175,34 +178,58 @@ def test_train_writes_checkpoint_and_metrics(tmp_path, monkeypatch):
 
     output_dir = tmp_path / "output"
     metrics_dir = tmp_path / "logs"
+    tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    previous_tracking_uri = mlflow.get_tracking_uri()
 
-    train_module.train(
-        Namespace(
-            seed=42,
-            max_images=None,
-            metadata=metadata_path,
-            train_dir=train_dir,
-            validation_dir=validation_dir,
-            image_size=32,
-            batch_size=2,
-            workers=0,
-            output_dir=output_dir,
-            metrics_dir=metrics_dir,
-            epochs=1,
-            learning_rate=1e-3,
-            patience=1,
+    try:
+        train_module.train(
+            Namespace(
+                seed=42,
+                max_images=None,
+                metadata=metadata_path,
+                train_dir=train_dir,
+                validation_dir=validation_dir,
+                image_size=32,
+                batch_size=2,
+                workers=0,
+                output_dir=output_dir,
+                metrics_dir=metrics_dir,
+                epochs=1,
+                learning_rate=1e-3,
+                patience=1,
+                mlflow_tracking_uri=tracking_uri,
+                mlflow_experiment="test-training",
+            )
         )
-    )
 
-    checkpoint = torch.load(
-        output_dir / "chest_xray_classifier.pt",
-        map_location="cpu",
-        weights_only=True,
-    )
-    metrics_files = list(metrics_dir.glob("training_metrics_*.json"))
-    assert len(metrics_files) == 1
-    metrics = json.loads(metrics_files[0].read_text(encoding="utf-8"))
-    assert checkpoint["label_names"] == ["Finding A", "Finding B"]
-    assert metrics["train_images"] == 4
-    assert metrics["validation_images"] == 4
-    assert len(metrics["history"]) == 1
+        checkpoint = torch.load(
+            output_dir / "chest_xray_classifier.pt",
+            map_location="cpu",
+            weights_only=True,
+        )
+        metrics_files = list(metrics_dir.glob("training_metrics_*.json"))
+        assert len(metrics_files) == 1
+        metrics = json.loads(metrics_files[0].read_text(encoding="utf-8"))
+        assert checkpoint["label_names"] == ["Finding A", "Finding B"]
+        assert metrics["train_images"] == 4
+        assert metrics["validation_images"] == 4
+        assert len(metrics["history"]) == 1
+
+        experiment = mlflow.get_experiment_by_name("test-training")
+        assert experiment is not None
+        run = mlflow.search_runs(
+            experiment_ids=[experiment.experiment_id],
+            output_format="list",
+        )[0]
+        assert run.data.params["batch_size"] == "2"
+        assert run.data.metrics["validation_macro_auroc"] >= 0
+        artifact_names = {
+            artifact.path
+            for artifact in mlflow.MlflowClient().list_artifacts(run.info.run_id)
+        }
+        assert artifact_names == {
+            "chest_xray_classifier.pt",
+            metrics_files[0].name,
+        }
+    finally:
+        mlflow.set_tracking_uri(previous_tracking_uri)
