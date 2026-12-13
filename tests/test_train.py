@@ -1,5 +1,6 @@
 import csv
 import json
+import sys
 from argparse import Namespace
 
 import mlflow
@@ -11,6 +12,15 @@ from src.dataset import ChestXrayDataset, ImageRecord
 from src.preprocess import create_splits, move_images
 import src.train as train_module
 from src.train import evaluate, load_directory_records
+
+
+def test_parse_args_uses_mlflow_tracking_uri_from_environment(monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow.example:5000")
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+
+    args = train_module.parse_args()
+
+    assert args.mlflow_tracking_uri == "http://mlflow.example:5000"
 
 
 def test_dataset_encodes_multiple_findings(tmp_path):

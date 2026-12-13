@@ -1,4 +1,5 @@
 import argparse
+from dotenv import load_dotenv
 import csv
 from datetime import datetime
 import json
@@ -111,8 +112,15 @@ def evaluate(
 
 
 def train(args: argparse.Namespace) -> None:
-    tracking_uri = getattr(args, "mlflow_tracking_uri", "sqlite:///mlruns/mlflow.db")
+    tracking_uri = (
+        getattr(args, "mlflow_tracking_uri", None)
+        or os.getenv("MLFLOW_TRACKING_URI")
+        or "sqlite:///mlruns/mlflow.db"
+    )
     mlflow.set_tracking_uri(tracking_uri)
+    registry_uri = os.getenv("MLFLOW_REGISTRY_URI")
+    if registry_uri:
+        mlflow.set_registry_uri(registry_uri)
     mlflow.set_experiment(
         getattr(args, "mlflow_experiment", "chest-x-ray-classifier")
     )
@@ -330,6 +338,7 @@ def _train_model(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata", type=Path, default=Path("data/raw/Data_Entry_2017.csv"))
     parser.add_argument("--train-dir", type=Path, default=Path("data/processed/train"))
@@ -348,8 +357,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument(
         "--mlflow-tracking-uri",
-        default="sqlite:///mlflow.db",
-        help="MLflow tracking URI (defaults to the local ./mlflow.db database)",
+        default=os.getenv("MLFLOW_TRACKING_URI", "sqlite:///mlruns/mlflow.db"),
+        help="MLflow tracking URI",
     )
     parser.add_argument(
         "--mlflow-experiment",
