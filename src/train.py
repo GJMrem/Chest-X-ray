@@ -111,6 +111,13 @@ def evaluate(
     return float(np.mean(list(aucs.values()))), aucs
 
 
+def save_checkpoint(path: Path, checkpoint: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, temporary_path)
+    temporary_path.replace(path)
+
+
 def train(args: argparse.Namespace) -> None:
     tracking_uri = (
         getattr(args, "mlflow_tracking_uri", None)
@@ -210,13 +217,52 @@ def _train_model(args: argparse.Namespace) -> None:
     use_amp = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = args.output_dir / "chest_xray_classifier.pt"
+    checkpoint_path = args.output_dir / "chest_xray_classifier_best.pt"
+    latest_checkpoint_path = args.output_dir / "chest_xray_classifier_latest.pt"
     args.metrics_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     metrics_path = args.metrics_dir / f"training_metrics_{timestamp}.json"
     history: list[dict[str, object]] = []
     best_macro_auc = -1.0
     epochs_without_improvement = 0
+    start_epoch = 1
+
+    resume_path = getattr(args, "resume", None)
+    if resume_path is not None:
+        resume_path = Path(resume_path)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
+        checkpoint = torch.load(resume_path, map_location=device, weights_only=True)
+        if checkpoint.get("label_names") != label_names:
+            raise ValueError(
+                "Resume checkpoint labels do not match the current train/validation data"
+            )
+        if checkpoint.get("image_size") != args.image_size:
+            raise ValueError(
+                "Resume checkpoint image_size does not match --image-size "
+                f"({checkpoint.get('image_size')} != {args.image_size})"
+            )
+        model.load_state_dict(checkpoint["model_state_dict"])
+        if "optimizer_state_dict" in checkpoint:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        if "scaler_state_dict" in checkpoint:
+            scaler.load_state_dict(checkpoint["scaler_state_dict"])
+        history = list(checkpoint.get("history", []))
+        best_macro_auc = float(
+            checkpoint.get(
+                "best_validation_macro_auroc",
+                checkpoint.get("validation_macro_auroc", -1.0),
+            )
+        )
+        epochs_without_improvement = int(
+            checkpoint.get("epochs_without_improvement", 0)
+        )
+        start_epoch = int(checkpoint.get("epoch", 0)) + 1
+        print(
+            f"Resuming from {resume_path} at epoch {start_epoch - 1}; "
+            f"training through epoch {args.epochs}",
+            flush=True,
+        )
 
     print(
         f"Training on {len(train_loader.dataset):,} images; "
@@ -224,7 +270,7 @@ def _train_model(args: argparse.Namespace) -> None:
         f"{len(label_names)} labels; device={device}",
         flush=True,
     )
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         start = time.monotonic()
         total_loss = 0.0
@@ -280,7 +326,8 @@ def _train_model(args: argparse.Namespace) -> None:
         if macro_auc > best_macro_auc:
             best_macro_auc = macro_auc
             epochs_without_improvement = 0
-            torch.save(
+            save_checkpoint(
+                checkpoint_path,
                 {
                     "model_state_dict": {
                         name: tensor.detach().cpu()
@@ -292,7 +339,6 @@ def _train_model(args: argparse.Namespace) -> None:
                     "validation_macro_auroc": macro_auc,
                     "epoch": epoch,
                 },
-                checkpoint_path,
             )
         else:
             epochs_without_improvement += 1
@@ -323,6 +369,25 @@ def _train_model(args: argparse.Namespace) -> None:
             + "\n",
             encoding="utf-8",
         )
+        save_checkpoint(
+            latest_checkpoint_path,
+            {
+                "model_state_dict": {
+                    name: tensor.detach().cpu()
+                    for name, tensor in model.state_dict().items()
+                },
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scaler_state_dict": scaler.state_dict(),
+                "label_names": label_names,
+                "image_size": args.image_size,
+                "normalization": {"mean": 0.5, "std": 0.5},
+                "validation_macro_auroc": macro_auc,
+                "best_validation_macro_auroc": best_macro_auc,
+                "epochs_without_improvement": epochs_without_improvement,
+                "epoch": epoch,
+                "history": history,
+            },
+        )
         if epochs_without_improvement >= args.patience:
             print(
                 f"Early stopping triggered after {epochs_without_improvement} "
@@ -332,8 +397,10 @@ def _train_model(args: argparse.Namespace) -> None:
             break
 
     print(f"Best checkpoint: {checkpoint_path}")
+    print(f"Latest resumable checkpoint: {latest_checkpoint_path}")
     print(f"Metrics: {metrics_path}")
     mlflow.log_artifact(str(checkpoint_path))
+    mlflow.log_artifact(str(latest_checkpoint_path))
     mlflow.log_artifact(str(metrics_path))
 
 
@@ -345,7 +412,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--validation-dir", type=Path, default=Path("data/processed/val"))
     parser.add_argument("--output-dir", type=Path, default=Path("models"))
     parser.add_argument("--metrics-dir", type=Path, default=Path("logs"))
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument(
         "--max-images",
         type=int,
@@ -367,6 +434,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--patience", type=int, default=5,
                         help="Stop after this many epochs without validation improvement")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        help=(
+            "Continue from a saved checkpoint (use the *_latest.pt checkpoint "
+            "to restore optimizer state)"
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if args.epochs < 1:
@@ -377,6 +452,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--learning-rate must be positive")
     if args.patience < 1:
         parser.error("--patience must be positive")
+    if args.resume is not None and not args.resume.is_file():
+        parser.error(f"--resume checkpoint not found: {args.resume}")
     return args
 
 

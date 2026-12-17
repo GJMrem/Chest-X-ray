@@ -38,3 +38,18 @@ uv run python -m src.predict data/interim/00000001_000.png
 
 Use `--max-images 12000 --epochs 1` for a quicker, sampled training run; omit
 `--max-images` to train on all available images.
+
+After an interrupted run or CUDA out-of-memory error, training automatically
+keeps `models/chest_xray_classifier_latest.pt` after every completed epoch.
+Resume with the same data, image size, batch size, and label configuration:
+
+```bash
+uv run python -m src.train --resume models/chest_xray_classifier_latest.pt --epochs 10
+```
+
+`--epochs` is the final total epoch number. For example, if the latest
+checkpoint completed epoch 5, `--epochs 10` trains epochs 6-10. The latest
+checkpoint restores model weights, AdamW state, AMP scaler state, metrics
+history, and early-stopping state. `chest_xray_classifier_best.pt` remains the
+best-validation-AUROC checkpoint and can also be used with `--resume`, though
+it does not contain optimizer state.

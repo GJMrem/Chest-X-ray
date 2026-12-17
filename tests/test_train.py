@@ -23,6 +23,21 @@ def test_parse_args_uses_mlflow_tracking_uri_from_environment(monkeypatch):
     assert args.mlflow_tracking_uri == "http://mlflow.example:5000"
 
 
+def test_parse_args_accepts_resume_checkpoint(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "chest_xray_classifier_latest.pt"
+    torch.save({"epoch": 2}, checkpoint)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train.py", "--resume", str(checkpoint), "--epochs", "5"],
+    )
+
+    args = train_module.parse_args()
+
+    assert args.resume == checkpoint
+    assert args.epochs == 5
+
+
 def test_dataset_encodes_multiple_findings(tmp_path):
     from PIL import Image
 
@@ -213,7 +228,12 @@ def test_train_writes_checkpoint_and_metrics(tmp_path, monkeypatch):
         )
 
         checkpoint = torch.load(
-            output_dir / "chest_xray_classifier.pt",
+            output_dir / "chest_xray_classifier_best.pt",
+            map_location="cpu",
+            weights_only=True,
+        )
+        latest_checkpoint = torch.load(
+            output_dir / "chest_xray_classifier_latest.pt",
             map_location="cpu",
             weights_only=True,
         )
@@ -221,6 +241,9 @@ def test_train_writes_checkpoint_and_metrics(tmp_path, monkeypatch):
         assert len(metrics_files) == 1
         metrics = json.loads(metrics_files[0].read_text(encoding="utf-8"))
         assert checkpoint["label_names"] == ["Finding A", "Finding B"]
+        assert latest_checkpoint["epoch"] == 1
+        assert "optimizer_state_dict" in latest_checkpoint
+        assert "scaler_state_dict" in latest_checkpoint
         assert metrics["train_images"] == 4
         assert metrics["validation_images"] == 4
         assert len(metrics["history"]) == 1
@@ -238,7 +261,8 @@ def test_train_writes_checkpoint_and_metrics(tmp_path, monkeypatch):
             for artifact in mlflow.MlflowClient().list_artifacts(run.info.run_id)
         }
         assert artifact_names == {
-            "chest_xray_classifier.pt",
+            "chest_xray_classifier_best.pt",
+            "chest_xray_classifier_latest.pt",
             metrics_files[0].name,
         }
     finally:
